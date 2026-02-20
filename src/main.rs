@@ -44,8 +44,26 @@
 
 use anyhow::{bail, Context, Result};
 use sandbox::SandboxConfig;
-use std::path::PathBuf;
-use std::process::Command;
+use serde::Serialize;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+
+/// Structured log entry for JSON output.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type")]
+enum LogEntry {
+    #[serde(rename = "stdout")]
+    Stdout { line: String },
+    #[serde(rename = "stderr")]
+    Stderr { line: String },
+    #[serde(rename = "exit")]
+    Exit { code: i32 },
+    #[serde(rename = "log")]
+    Log { level: String, message: String },
+}
 
 /// Parsed command-line arguments for the sandbox binary.
 ///
@@ -62,6 +80,7 @@ struct CliArgs {
     config: Option<PathBuf>,
     preset: Option<String>,
     verbose: bool,
+    json: bool,
     command: Vec<String>,
 }
 
@@ -88,6 +107,38 @@ fn parse_permission_flag(s: &str) -> (bool, bool, bool) {
     let w = rest.contains('w');
     let x = rest.contains('x');
     (r, w, x)
+}
+
+/// Resolve a command path, handling both absolute paths and commands that need PATH resolution.
+///
+/// If the command is already an absolute path, returns it as-is.
+/// Otherwise, tries to resolve it using PATH or common system directories.
+fn resolve_command_path(command: &str) -> Result<PathBuf> {
+    // If already an absolute path, use it directly
+    if Path::new(command).is_absolute() {
+        return Ok(PathBuf::from(command));
+    }
+
+    // Try to resolve using PATH
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let candidate = PathBuf::from(dir).join(command);
+            if candidate.exists() && candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    // Fallback: check common system directories
+    for dir in ["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/opt/homebrew/bin"] {
+        let candidate = PathBuf::from(dir).join(command);
+        if candidate.exists() && candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    // If we can't resolve it, return the original (let Command::new handle the error)
+    Ok(PathBuf::from(command))
 }
 
 /// Print usage/help text to stdout and exit.
@@ -117,6 +168,7 @@ VERBOSE SYNTAX:
 OPTIONS:
     -h, --help           Print this help message and exit
     -v, --verbose        Enable verbose/debug output on stderr
+    --json               Output structured JSON logs (one JSON object per line)
     --allow-read PATH    Allow read access to PATH
     --allow-write PATH   Allow write access to PATH
     --allow-exec PATH    Allow execute access to PATH
@@ -217,6 +269,9 @@ fn parse_args(args: Vec<String>) -> Result<CliArgs> {
             "--verbose" => {
                 cli.verbose = true;
             }
+            "--json" => {
+                cli.json = true;
+            }
 
             // Short flags
             "-v" => {
@@ -256,8 +311,8 @@ fn parse_args(args: Vec<String>) -> Result<CliArgs> {
 fn main() -> Result<()> {
     let cli = parse_args(std::env::args().collect())?;
 
-    // Setup tracing if verbose
-    if cli.verbose {
+    // Setup tracing if verbose (but not in JSON mode - we use structured logging instead)
+    if cli.verbose && !cli.json {
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .with_target(false)
@@ -288,7 +343,7 @@ fn main() -> Result<()> {
     };
 
     // Merge CLI overrides into config
-    let cli_overrides = SandboxConfig {
+    let mut cli_overrides = SandboxConfig {
         read_paths: cli.read_paths,
         write_paths: cli.write_paths,
         exec_paths: cli.exec_paths,
@@ -296,6 +351,14 @@ fn main() -> Result<()> {
         full_environment: cli.full_environment,
         network: cli.network,
     };
+    
+    // Always allow /dev/tty access for interactive password prompts (e.g., ssh)
+    // This is safe as /dev/tty is just the controlling terminal
+    let dev_tty = PathBuf::from("/dev/tty");
+    if dev_tty.exists() && !cli_overrides.write_paths.contains(&dev_tty) {
+        cli_overrides.write_paths.push(dev_tty);
+    }
+    
     config.merge(&cli_overrides);
 
     // Validate command
@@ -306,30 +369,258 @@ fn main() -> Result<()> {
     let program = &cli.command[0];
     let args = &cli.command[1..];
 
+    // Resolve command path if it's not already absolute
+    let resolved_program = resolve_command_path(program)
+        .with_context(|| format!("Failed to resolve command: {}", program))?;
+
     if cli.verbose {
-        eprintln!("sandbox: command = {} {:?}", program, args);
-        eprintln!("sandbox: read_paths = {:?}", config.read_paths);
-        eprintln!("sandbox: write_paths = {:?}", config.write_paths);
-        eprintln!("sandbox: exec_paths = {:?}", config.exec_paths);
-        eprintln!("sandbox: full_environment = {}", config.full_environment);
-        eprintln!("sandbox: network = {}", config.network);
+        if cli.json {
+            // Output verbose info as JSON log entries
+            let log_entries = vec![
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("command = {} {:?} (resolved: {:?})", program, args, resolved_program),
+                },
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("read_paths = {:?}", config.read_paths),
+                },
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("write_paths = {:?}", config.write_paths),
+                },
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("exec_paths = {:?}", config.exec_paths),
+                },
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("full_environment = {}", config.full_environment),
+                },
+                LogEntry::Log {
+                    level: "info".to_string(),
+                    message: format!("network = {}", config.network),
+                },
+            ];
+            for entry in log_entries {
+                let json = serde_json::to_string(&entry)
+                    .context("Failed to serialize log entry")?;
+                eprintln!("{}", json);
+            }
+        } else {
+            eprintln!("sandbox: command = {} {:?} (resolved: {:?})", program, args, resolved_program);
+            eprintln!("sandbox: read_paths = {:?}", config.read_paths);
+            eprintln!("sandbox: write_paths = {:?}", config.write_paths);
+            eprintln!("sandbox: exec_paths = {:?}", config.exec_paths);
+            eprintln!("sandbox: full_environment = {}", config.full_environment);
+            eprintln!("sandbox: network = {}", config.network);
+        }
     }
 
-    // Build the command
-    let mut command = Command::new(program);
+    // Check if stdin is a TTY (interactive terminal)
+    let is_tty = atty::is(atty::Stream::Stdin);
+    
+    // For interactive terminals, inherit stdout/stderr directly so password prompts work
+    // For non-interactive (pipes/redirects), capture them for logging
+    let should_capture_output = !is_tty || cli.json;
+    
+    // Build the command using the resolved path
+    let mut command = Command::new(&resolved_program);
     command.args(args);
+    
+    // Set up stdin/stdout/stderr based on mode
+    command.stdin(Stdio::inherit());
+    
+    if should_capture_output {
+        command.stdout(Stdio::piped());
+        command.stderr(Stdio::piped());
+    } else {
+        command.stdout(Stdio::inherit());
+        command.stderr(Stdio::inherit());
+    }
 
     // Build sandbox and spawn the command inside it
     let mut child = config
         .spawn(command)
         .with_context(|| format!("Failed to spawn sandboxed command: {}", program))?;
 
-    // Wait for child and proxy exit code
-    let status = child
-        .wait()
-        .context("Failed to wait for sandboxed child process")?;
+    if cli.json {
+        // JSON mode always requires piped output
+        if !should_capture_output {
+            bail!("--json flag requires output to be captured, but stdin is a TTY. Use --json only with non-interactive commands or piped input.");
+        }
+        
+        // JSON streaming mode: stream output line-by-line as JSON
+        let stdout_handle = child.stdout.take().expect("stdout should be piped");
+        let stderr_handle = child.stderr.take().expect("stderr should be piped");
 
-    std::process::exit(status.code().unwrap_or(1));
+        let (tx, rx) = mpsc::channel::<(String, String)>(); // (stream_type, line)
+
+        // Spawn thread to read stdout
+        let tx_stdout = tx.clone();
+        let stdout_thread = thread::spawn(move || {
+            let reader = BufReader::new(stdout_handle);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if tx_stdout.send(("stdout".to_string(), line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Spawn thread to read stderr
+        let tx_stderr = tx.clone();
+        let stderr_thread = thread::spawn(move || {
+            let reader = BufReader::new(stderr_handle);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        if tx_stderr.send(("stderr".to_string(), line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Spawn thread to read from channel and output JSON as lines arrive
+        let output_thread = thread::spawn(move || {
+            for (stream_type, line) in rx {
+                let entry = match stream_type.as_str() {
+                    "stdout" => LogEntry::Stdout { line },
+                    "stderr" => LogEntry::Stderr { line },
+                    _ => continue,
+                };
+                if let Ok(json) = serde_json::to_string(&entry) {
+                    println!("{}", json);
+                }
+            }
+        });
+
+        // Wait for child to finish
+        let status = child
+            .wait()
+            .context("Failed to wait for sandboxed child process")?;
+
+        // Close the sender so receiver knows when to stop
+        drop(tx);
+
+        // Wait for reader threads to finish
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        
+        // Wait for output thread to finish
+        let _ = output_thread.join();
+
+        let exit_code = status.code().unwrap_or(1);
+        
+        // Output exit code as JSON
+        let exit_entry = LogEntry::Exit { code: exit_code };
+        let json = serde_json::to_string(&exit_entry)
+            .context("Failed to serialize exit entry")?;
+        println!("{}", json);
+
+        std::process::exit(exit_code);
+    } else if should_capture_output {
+        // Normal mode with captured output: stream output in real-time
+        let stdout_handle = child.stdout.take().expect("stdout should be piped");
+        let stderr_handle = child.stderr.take().expect("stderr should be piped");
+
+        let (tx, rx) = mpsc::channel::<(String, String)>(); // (stream_type, line)
+
+        // Spawn thread to read stdout and forward immediately
+        let tx_stdout = tx.clone();
+        let stdout_thread = thread::spawn(move || {
+            let reader = BufReader::new(stdout_handle);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        // Forward to stdout immediately for interactive prompts
+                        println!("{}", line);
+                        // Also send to channel for potential error reporting
+                        let _ = tx_stdout.send(("stdout".to_string(), line));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Spawn thread to read stderr and forward immediately
+        let tx_stderr = tx.clone();
+        let stderr_thread = thread::spawn(move || {
+            let reader = BufReader::new(stderr_handle);
+            for line in reader.lines() {
+                match line {
+                    Ok(line) => {
+                        // Forward to stderr immediately for interactive prompts
+                        eprintln!("{}", line);
+                        // Also send to channel for potential error reporting
+                        let _ = tx_stderr.send(("stderr".to_string(), line));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Wait for child to finish
+        let status = child
+            .wait()
+            .context("Failed to wait for sandboxed child process")?;
+
+        // Close the sender so receiver knows when to stop
+        drop(tx);
+
+        // Drain any remaining messages (though they've already been printed)
+        let mut stdout_lines = Vec::new();
+        let mut stderr_lines = Vec::new();
+        for (stream_type, line) in rx {
+            match stream_type.as_str() {
+                "stdout" => stdout_lines.push(line),
+                "stderr" => stderr_lines.push(line),
+                _ => {}
+            }
+        }
+
+        // Wait for reader threads to finish
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+
+        // If command failed or verbose mode, show diagnostic info
+        let exit_code = status.code().unwrap_or(1);
+        if exit_code != 0 || cli.verbose {
+            if exit_code != 0 {
+                eprintln!("sandbox: command exited with code {}", exit_code);
+            }
+            if cli.verbose {
+                if stdout_lines.is_empty() && stderr_lines.is_empty() {
+                    eprintln!("sandbox: no output captured");
+                }
+            }
+        }
+
+        std::process::exit(exit_code);
+    } else {
+        // Interactive mode: stdout/stderr are inherited, just wait for child
+        let status = child
+            .wait()
+            .context("Failed to wait for sandboxed child process")?;
+
+        let exit_code = status.code().unwrap_or(1);
+        
+        // If command failed or verbose mode, show diagnostic info
+        if exit_code != 0 || cli.verbose {
+            if exit_code != 0 {
+                eprintln!("sandbox: command exited with code {}", exit_code);
+            }
+        }
+
+        std::process::exit(exit_code);
+    }
 }
 
 #[cfg(test)]
