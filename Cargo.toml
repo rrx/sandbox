@@ -1,0 +1,31 @@
+[package]
+name = "lunch-sandbox"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "OS-level sandbox wrapper for filesystem and network restriction using Birdcage"
+repository = "https://github.com/rsadler/sandbox"
+homepage = "https://github.com/rsadler/sandbox"
+readme = "README.md"
+keywords = ["sandbox", "security", "filesystem", "birdcage", "cli"]
+categories = ["command-line-utilities", "os"]
+authors = ["Ryan Sadler"]
+
+[lib]
+name = "sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sandbox"
+path = "src/main.rs"
+
+[dependencies]
+birdcage = "0.8"
+anyhow = "1.0"
+toml = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.8"

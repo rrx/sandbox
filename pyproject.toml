@@ -1,0 +1,26 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "lunch-sandbox"
+version = "0.1.0"
+description = "OS-level sandbox wrapper for filesystem and network restriction"
+requires-python = ">=3.8"
+license = { text = "GPL-3.0-or-later" }
+readme = "README.md"
+keywords = ["sandbox", "security", "filesystem", "cli"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Topic :: Security",
+    "Topic :: System :: Operating System",
+    "Environment :: Console",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+]
+
+[project.urls]
+Repository = "https://github.com/rsadler/sandbox"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "Cargo.toml"
